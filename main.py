@@ -1,6 +1,11 @@
 """Exact set-cover benchmark solver: bitmask branch-and-bound, dominated-set
-removal, forced sets, perturbed-greedy upper bounds, packing lower bound,
-MRV branching, transposition memoisation. Standard library only."""
+removal, forced sets, perturbed-greedy upper bounds, packing and ceiling
+lower bounds, MRV branching, transposition memoisation. Elements are
+relabelled rarest-first so the packing bound can greedily take the lowest
+uncovered bit in O(bound) instead of scanning every uncovered element; the
+cheap ceiling bound is checked before packing, packing stops at the pruning
+limit, and greedy restarts stop once the upper bound meets the root lower
+bound. Standard library only."""
 import sys
 sys.setrecursionlimit(10000)
 
@@ -21,6 +26,30 @@ def solve_one(U, masks):
         else:
             kept.append(m)
     masks = kept
+    # Relabel elements rarest-first (bit 0 = covered by fewest kept sets).
+    # The packing bound below then picks a good element by taking the lowest
+    # uncovered bit, and the MRV scan meets small candidate lists early.
+    if U:
+        freq = [0] * U
+        for m in masks:
+            mm = m
+            while mm:
+                b = mm & -mm
+                freq[b.bit_length() - 1] += 1
+                mm ^= b
+        newbit = [0] * U
+        for pos, e in enumerate(sorted(range(U), key=lambda e: freq[e])):
+            newbit[e] = 1 << pos
+        remapped = []
+        for m in masks:
+            nm = 0
+            mm = m
+            while mm:
+                b = mm & -mm
+                nm |= newbit[b.bit_length() - 1]
+                mm ^= b
+            remapped.append(nm)
+        masks = remapped
     M = len(masks)
     sizes = [m.bit_count() for m in masks]
     cover = [[] for _ in range(U)]
@@ -52,6 +81,30 @@ def solve_one(U, masks):
             u ^= b
     if not unc0:
         return forced
+    # co-cover masks per element for the packing bound: co[e] is everything
+    # coverable together with e, so greedily picking an uncovered element and
+    # deleting its co-cover counts elements no single set can pair up; that
+    # count is a lower bound on the sets still needed. Rarest-first labelling
+    # makes the lowest uncovered bit a good pick. Stop at `limit`: callers
+    # only need to know whether the bound reaches it.
+    co = [0] * U
+    for e in range(U):
+        r = 0
+        for i in cover[e]:
+            r |= masks[i]
+        co[e] = r
+    def packing_lb(unc, limit=1 << 30):
+        cnt = 0
+        u = unc
+        while u:
+            b = u & -u
+            cnt += 1
+            if cnt >= limit:
+                return cnt
+            u &= ~co[b.bit_length() - 1]
+        return cnt
+    maxsz = max(sizes)
+    lb0 = forced + max(-(-unc0.bit_count() // maxsz), packing_lb(unc0))
     # greedy upper bounds with deterministic perturbations
     best = M
     seed = 1234567
@@ -75,38 +128,11 @@ def solve_one(U, masks):
                 break
         if cnt < best and not unc:
             best = cnt
-    maxsz = max(sizes)
-    if best == forced + -(-unc0.bit_count() // maxsz):
+            if best <= lb0:
+                break
+    if best <= lb0:
         return best
     seen = {}
-    # co-cover masks per element for packing bound
-    co = [0] * U
-    for e in range(U):
-        r = 0
-        for i in cover[e]:
-            r |= masks[i]
-        co[e] = r
-    def packing_lb(unc):
-        cnt = 0
-        u = unc
-        while u:
-            # pick element whose co-cover removes fewest uncovered (stronger bound)
-            best_e = -1; best_rm = 10**9
-            uu = u
-            while uu:
-                b = uu & -uu
-                e = b.bit_length() - 1
-                rm = (co[e] & u).bit_count()
-                if rm < best_rm:
-                    best_rm = rm; best_e = e
-                    if rm <= 2:
-                        break
-                uu ^= b
-            cnt += 1
-            u &= ~co[best_e]
-        return cnt
-    if forced + packing_lb(unc0) >= best:
-        return best
     def dfs(unc, depth):
         nonlocal best
         if not unc:
@@ -119,7 +145,10 @@ def solve_one(U, masks):
         if prev is not None and prev <= depth:
             return
         seen[unc] = depth
-        if depth + packing_lb(unc) >= best:
+        # cheap ceiling bound first; packing only if that cannot prune
+        if depth + -(-unc.bit_count() // maxsz) >= best:
+            return
+        if depth + packing_lb(unc, best - depth) >= best:
             return
         # MRV element
         chosen_list = None
